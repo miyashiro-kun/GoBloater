@@ -1,343 +1,132 @@
 package main
 
 import (
-	"fmt"
-	"image/color"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
 	"strings"
-
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
+	"sync"
+	"time"
 )
 
-type appTheme struct{ fyne.Theme }
+//go:embed ui.html
+var page []byte
 
-func (t appTheme) Color(n fyne.ThemeColorName, _ fyne.ThemeVariant) color.Color {
-	switch n {
-	case theme.ColorNameBackground:
-		return colSurface
-	case theme.ColorNamePrimary:
-		return colPrimary
-	case theme.ColorNameButton:
-		return colTonal
-	case theme.ColorNameOverlayBackground, theme.ColorNameMenuBackground:
-		return colCard
-	}
-	return t.Theme.Color(n, theme.VariantLight)
+var actions = map[string]action{
+	"disable": actDisable, "enable": actEnable, "uninstall": actUninstall,
+	"restore": actRestore, "stop": actStop,
 }
 
-var filters = []string{"Semua", "Pengguna", "Sistem", "Nonaktif", "Dicopot"}
-
-type row struct {
-	bg     *canvas.Rectangle
-	check  *widget.Check
-	icon   *canvas.Image
-	name   *widget.Label
-	id     *widget.Label
-	state  *widget.Label
-	rating *canvas.Text
-	menu   *widget.Button
+type request struct {
+	Action string   `json:"action"` // kosong = hanya muat ulang
+	IDs    []string `json:"ids"`
+	Root   bool     `json:"root"`
 }
 
-type ui struct {
-	win     fyne.Window
-	apps    []*pkg
-	visible []*pkg
-	query   string
-	filter  string
-	busy    bool
-	rows    map[fyne.CanvasObject]*row
-
-	list     *widget.List
-	status   *widget.Label
-	count    *widget.Label
-	reload   *widget.Button
-	root     *widget.Check
-	activity *widget.Activity
-	actions  []*widget.Button
+type response struct {
+	Apps   []*pkg `json:"apps"` // null kalau gagal dimuat
+	Status string `json:"status"`
 }
 
-func (u *ui) matches(p *pkg) bool {
-	q := strings.ToLower(u.query)
-	if !strings.Contains(strings.ToLower(p.name), q) && !strings.Contains(strings.ToLower(p.id), q) {
-		return false
-	}
-	switch u.filter {
-	case "Pengguna":
-		return !p.system
-	case "Sistem":
-		return p.system
-	case "Nonaktif":
-		return p.installed && !p.enabled
-	case "Dicopot":
-		return !p.installed
-	}
-	return true
-}
+var mu sync.Mutex // satu pekerjaan adb dalam satu waktu
 
-func (u *ui) refilter() {
-	u.visible = u.visible[:0]
-	for _, p := range u.apps {
-		if u.matches(p) {
-			u.visible = append(u.visible, p)
+func run(req request) response {
+	mu.Lock()
+	defer mu.Unlock()
+
+	var lines []string
+	if a, ok := actions[req.Action]; ok {
+		allowed := true
+		if req.Root {
+			out, err := runADB("shell", "su -c id")
+			allowed = err == nil && strings.Contains(out, "uid=0")
 		}
-	}
-	u.list.Refresh()
-}
-
-func (u *ui) selected() []string {
-	var ids []string
-	for _, p := range u.apps {
-		if p.selected {
-			ids = append(ids, p.id)
-		}
-	}
-	return ids
-}
-
-func setEnabled(w fyne.Disableable, on bool) {
-	if on {
-		w.Enable()
-	} else {
-		w.Disable()
-	}
-}
-
-func (u *ui) updateControls() {
-	n := len(u.selected())
-	u.count.SetText(fmt.Sprintf("%d dipilih", n))
-	for _, b := range u.actions {
-		setEnabled(b, n > 0 && !u.busy)
-	}
-	setEnabled(u.reload, !u.busy)
-	setEnabled(u.root, !u.busy)
-	if u.busy {
-		u.activity.Show()
-		u.activity.Start()
-	} else {
-		u.activity.Stop()
-		u.activity.Hide()
-	}
-}
-
-// work menjalankan tindakan (boleh kosong) lalu memuat ulang daftar di latar belakang.
-func (u *ui) work(a action, ids []string) {
-	u.busy = true
-	u.status.SetText("Memproses, tunggu sebentar...")
-	u.updateControls()
-	u.list.Refresh()
-	root := u.root.Checked
-
-	go func() {
-		var log []string
-		if len(ids) > 0 {
-			allowed := true
-			if root {
-				out, err := runADB("shell", "su -c id")
-				allowed = err == nil && strings.Contains(out, "uid=0")
-			}
-			if allowed {
-				for _, id := range ids {
-					log = append(log, applyAction(a, id, root))
+		if allowed {
+			for _, id := range req.IDs {
+				if !validID.MatchString(id) || isCritical(id) {
+					lines = append(lines, "Ditolak: "+id)
+					continue
 				}
-			} else {
-				log = []string{"Akses root tidak tersedia. Pastikan HP sudah root dan izinkan Shell di aplikasi root."}
+				lines = append(lines, applyAction(a, id, req.Root))
 			}
-		}
-		apps, err := loadApps()
-		if err != nil {
-			log = append(log, err.Error())
-		}
-		fyne.Do(func() {
-			if err == nil {
-				u.apps = apps
-			}
-			u.busy = false
-			text := strings.Join(log, "\n")
-			if text == "" {
-				text = "Siap."
-			}
-			u.status.SetText(text)
-			u.updateControls()
-			u.refilter()
-		})
-	}()
-}
-
-func (u *ui) confirm(a action, ids []string) {
-	titles := map[action]string{
-		actDisable: "Disable", actUninstall: "Uninstall", actEnable: "Re-enable",
-		actRestore: "Install kembali", actStop: "Paksa berhenti",
-	}
-	names := widget.NewLabelWithStyle(strings.Join(ids, "\n"), fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
-	scroll := container.NewVScroll(names)
-	scroll.SetMinSize(fyne.NewSize(420, 200))
-	head := widget.NewLabel(fmt.Sprintf("Tindakan: %s\nSalah pilih app sistem bisa membuat HP bermasalah. Lanjutkan untuk:", titles[a]))
-	head.Wrapping = fyne.TextWrapWord
-	dialog.ShowCustomConfirm("Konfirmasi", "Lanjutkan", "Batal",
-		container.NewBorder(head, nil, nil, nil, scroll),
-		func(ok bool) {
-			if ok {
-				u.work(a, ids)
-			}
-		}, u.win)
-}
-
-func (u *ui) newRow() fyne.CanvasObject {
-	r := &row{
-		bg:     canvas.NewRectangle(colCard),
-		check:  widget.NewCheck("", nil),
-		icon:   canvas.NewImageFromResource(theme.FileApplicationIcon()),
-		name:   widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		id:     widget.NewLabel(""),
-		state:  widget.NewLabel(""),
-		rating: canvas.NewText("Tidak aman", colPrimary),
-		menu:   widget.NewButton("Menu", nil),
-	}
-	r.bg.CornerRadius = 16
-	r.icon.FillMode = canvas.ImageFillContain
-	r.icon.SetMinSize(fyne.NewSize(40, 40))
-	r.name.Truncation = fyne.TextTruncateEllipsis
-	r.id.Truncation = fyne.TextTruncateEllipsis
-	r.rating.TextStyle = fyne.TextStyle{Bold: true}
-
-	left := container.NewHBox(container.NewCenter(r.check), container.NewCenter(r.icon))
-	right := container.NewHBox(r.state, container.NewCenter(r.rating), container.NewCenter(r.menu))
-	content := container.NewBorder(nil, nil, left, right, container.NewVBox(r.name, r.id))
-	obj := container.NewStack(r.bg, container.NewPadded(content))
-	u.rows[obj] = r
-	return obj
-}
-
-func (u *ui) updateRow(i widget.ListItemID, obj fyne.CanvasObject) {
-	if i >= len(u.visible) {
-		return
-	}
-	p, r := u.visible[i], u.rows[obj]
-	crit := isCritical(p.id)
-
-	paint := func() {
-		if p.selected {
-			r.bg.FillColor = colTonal
 		} else {
-			r.bg.FillColor = colCard
+			lines = append(lines, "Akses root tidak tersedia. Pastikan HP sudah root dan izinkan Shell di aplikasi root.")
 		}
-		r.bg.Refresh()
 	}
-	paint()
-
-	// lepas callback lama dulu karena baris dipakai ulang
-	r.check.OnChanged = nil
-	r.check.SetChecked(p.selected)
-	r.check.OnChanged = func(on bool) {
-		p.selected = on
-		paint()
-		u.updateControls()
+	apps, err := loadApps()
+	if err != nil {
+		lines = append(lines, err.Error())
 	}
-	setEnabled(r.check, !crit)
-
-	r.icon.Resource = theme.FileApplicationIcon()
-	if len(p.icon) > 0 {
-		r.icon.Resource = fyne.NewStaticResource(p.id+".png", p.icon)
+	status := strings.Join(lines, "\n")
+	if status == "" {
+		status = "Siap."
 	}
-	r.icon.Refresh()
-
-	r.name.SetText(p.name)
-	r.id.SetText(p.id)
-
-	switch {
-	case !p.installed:
-		r.state.SetText("Dicopot")
-	case !p.enabled:
-		r.state.SetText("Nonaktif")
-	case p.system:
-		r.state.SetText("Sistem")
-	default:
-		r.state.SetText("Pengguna")
-	}
-
-	r.rating.Text, r.rating.Color = rating(p.id, p.system)
-	r.rating.Refresh()
-
-	if crit {
-		r.menu.Hide()
-		return
-	}
-	r.menu.Show()
-	setEnabled(r.menu, !u.busy)
-	r.menu.OnTapped = func() {
-		item := func(label string, a action) *fyne.MenuItem {
-			return fyne.NewMenuItem(label, func() { u.confirm(a, []string{p.id}) })
-		}
-		menu := fyne.NewMenu("",
-			item("Disable", actDisable), item("Uninstall", actUninstall),
-			item("Re-enable", actEnable), item("Install kembali", actRestore))
-		pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(r.menu)
-		widget.ShowPopUpMenuAtPosition(menu, u.win.Canvas(), pos.AddXY(0, r.menu.Size().Height))
-	}
+	return response{Apps: apps, Status: status}
 }
 
-func (u *ui) build() fyne.CanvasObject {
-	u.list = widget.NewList(func() int { return len(u.visible) }, u.newRow, u.updateRow)
-	u.list.OnSelected = func(i widget.ListItemID) { u.list.Unselect(i) }
-
-	u.reload = widget.NewButton("Muat ulang", func() { u.work(actDisable, nil) })
-	u.root = widget.NewCheck("Mode root", nil)
-	u.activity = widget.NewActivity()
-
-	search := widget.NewEntry()
-	search.SetPlaceHolder("Cari nama atau package")
-	search.OnChanged = func(s string) {
-		u.query = s
-		u.refilter()
-	}
-
-	tabs := widget.NewRadioGroup(filters, nil)
-	tabs.Horizontal = true
-	tabs.Required = true
-	tabs.Selected = u.filter
-	tabs.OnChanged = func(s string) {
-		u.filter = s
-		u.refilter()
-	}
-
-	title := widget.NewLabelWithStyle("Android Debloater", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	top := container.NewVBox(container.NewHBox(title, u.reload, u.root, u.activity), search, tabs)
-
-	u.count = widget.NewLabel("")
-	bar := container.NewHBox(u.count)
-	for _, b := range []struct {
-		a     action
-		label string
-	}{
-		{actDisable, "Nonaktifkan"}, {actUninstall, "Copot"}, {actEnable, "Aktifkan"},
-		{actRestore, "Pulihkan"}, {actStop, "Paksa berhenti"},
-	} {
-		btn := widget.NewButton(b.label, func() { u.confirm(b.a, u.selected()) })
-		u.actions = append(u.actions, btn)
-		bar.Add(btn)
-	}
-
-	u.status = widget.NewLabel("")
-	u.status.Wrapping = fyne.TextWrapWord
-	statusScroll := container.NewVScroll(u.status)
-	statusScroll.SetMinSize(fyne.NewSize(0, 60))
-
-	return container.NewBorder(top, container.NewVBox(bar, statusScroll), nil, nil, u.list)
+// fatal menulis pesan ke berkas karena build windowsgui tidak punya konsol.
+func fatal(err error) {
+	_ = os.WriteFile("debloater-error.txt", []byte(err.Error()), 0o644)
+	log.Fatal(err)
 }
 
 func main() {
 	setupADB()
-	a := app.New()
-	a.Settings().SetTheme(appTheme{theme.DefaultTheme()})
 
-	u := &ui{win: a.NewWindow("Android Debloater"), filter: filters[0], rows: map[fyne.CanvasObject]*row{}}
-	u.win.SetContent(u.build())
-	u.win.Resize(fyne.NewSize(820, 680))
-	a.Lifecycle().SetOnStarted(func() { u.work(actDisable, nil) })
-	u.win.ShowAndRun()
+	secret := make([]byte, 16)
+	if _, err := rand.Read(secret); err != nil {
+		fatal(err)
+	}
+	token := hex.EncodeToString(secret)
+
+	// hanya bisa diakses dari komputer ini
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fatal(err)
+	}
+
+	// api hanya menerima POST yang membawa token milik halaman ini
+	api := func(handler http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.Header.Get("X-Token") != token {
+				http.Error(w, "ditolak", http.StatusForbidden)
+				return
+			}
+			handler(w, r)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(page)
+	})
+	mux.HandleFunc("/run", api(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(run(req))
+	}))
+	mux.HandleFunc("/quit", api(func(http.ResponseWriter, *http.Request) {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			mu.Lock() // tunggu pekerjaan adb selesai
+			os.Exit(0)
+		}()
+	}))
+
+	url := "http://" + listener.Addr().String() + "/#" + token
+	if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
+		fatal(err)
+	}
+	fatal(http.Serve(listener, mux))
 }

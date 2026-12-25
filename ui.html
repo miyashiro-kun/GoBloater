@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android Debloater</title>
+<style>
+  body { margin: 0; font: 14px "Segoe UI", sans-serif; background: #f4fbf8; color: #111; }
+  header, footer { position: sticky; background: #f4fbf8; padding: 12px 16px; }
+  header { top: 0; } footer { bottom: 0; }
+  main { max-width: 820px; margin: auto; padding: 0 16px; }
+  button, select { border: 0; border-radius: 16px; padding: 7px 14px; background: #cce8e2; cursor: pointer; }
+  button:disabled, select:disabled { opacity: .5; cursor: default; }
+  button.on, button.go { background: #006a60; color: #fff; }
+  #q { box-sizing: border-box; width: 100%; padding: 10px; margin: 8px 0; }
+  .row { display: flex; align-items: center; gap: 10px; background: #e9efed; border-radius: 16px; padding: 10px; margin-bottom: 6px; }
+  .row.sel { background: #cce8e2; }
+  .row img, .row .noicon { width: 40px; height: 40px; }
+  .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .name small { display: block; }
+  .Aman { color: #006a60; } .Hati-hati { color: #965a00; } .Tidak { color: #ba1a1a; }
+  #status { max-height: 80px; overflow: auto; white-space: pre-wrap; margin-top: 8px; }
+  dialog { border: 0; border-radius: 16px; background: #e9efed; max-width: 480px; }
+  #ids { max-height: 200px; overflow: auto; }
+</style>
+
+<header><main>
+  <b>Android Debloater</b>
+  <button id="reload">Muat ulang</button>
+  <label><input type="checkbox" id="root"> Mode root</label>
+  <button id="quit">Keluar</button>
+  <input id="q" placeholder="Cari nama atau package">
+  <div id="tabs"></div>
+</main></header>
+
+<main id="list"></main>
+
+<footer><main>
+  <span id="count">0 dipilih</span>
+  <span id="bar"></span>
+  <div id="status"></div>
+</main></footer>
+
+<dialog id="confirm">
+  <p id="head"></p>
+  <p>Salah pilih app sistem bisa membuat HP bermasalah. Lanjutkan untuk:</p>
+  <pre id="ids"></pre>
+  <button id="no">Batal</button> <button id="yes" class="go">Lanjutkan</button>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const token = location.hash.slice(1);
+const filters = {
+  Semua: a => true, Pengguna: a => !a.system, Sistem: a => a.system,
+  Nonaktif: a => a.installed && !a.enabled, Dicopot: a => !a.installed,
+};
+const labels = { disable: "Disable", uninstall: "Uninstall", enable: "Re-enable", restore: "Install kembali", stop: "Paksa berhenti" };
+let apps = [], filter = "Semua", busy = false, pending = null;
+const selected = new Set();
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function controls() {
+  $("count").textContent = selected.size + " dipilih";
+  for (const b of $("bar").children) b.disabled = busy || !selected.size;
+  $("reload").disabled = $("root").disabled = $("quit").disabled = busy;
+}
+
+function row(a) {
+  const div = el("div", "", "row" + (selected.has(a.id) ? " sel" : ""));
+  const check = el("input");
+  check.type = "checkbox";
+  check.checked = selected.has(a.id);
+  check.disabled = a.critical;
+  check.onchange = () => {
+    check.checked ? selected.add(a.id) : selected.delete(a.id);
+    div.classList.toggle("sel", check.checked);
+    controls();
+  };
+  let icon = el("span", "📦", "noicon");
+  if (a.icon) {
+    icon = el("img");
+    icon.src = "data:image/png;base64," + a.icon;
+  }
+  const name = el("div", "", "name");
+  name.append(el("b", a.name), el("small", a.id));
+  const state = !a.installed ? "Dicopot" : !a.enabled ? "Nonaktif" : a.system ? "Sistem" : "Pengguna";
+  div.append(check, icon, name, el("small", state), el("b", a.rating, a.rating.split(" ")[0]));
+  if (!a.critical) {
+    const menu = el("select");
+    menu.disabled = busy;
+    menu.add(new Option("Menu", ""));
+    for (const key of ["disable", "uninstall", "enable", "restore"]) menu.add(new Option(labels[key], key));
+    menu.onchange = () => { ask(menu.value, [a.id]); menu.value = ""; };
+    div.append(menu);
+  }
+  return div;
+}
+
+function render() {
+  const q = $("q").value.toLowerCase();
+  const rows = apps.filter(a => filters[filter](a) && (a.name + "\n" + a.id).toLowerCase().includes(q));
+  $("list").replaceChildren(...rows.map(row));
+  controls();
+}
+
+async function post(path, body) {
+  const res = await fetch(path, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(await res.text());
+  return res;
+}
+
+async function work(action, ids) {
+  busy = true;
+  $("status").textContent = "Memproses, tunggu sebentar...";
+  render();
+  try {
+    const data = await (await post("/run", { action, ids, root: $("root").checked })).json();
+    if (data.apps) { apps = data.apps; selected.clear(); }
+    $("status").textContent = data.status;
+  } catch (err) {
+    $("status").textContent = "Gagal menghubungi aplikasi: " + err.message;
+  }
+  busy = false;
+  render();
+}
+
+function ask(action, ids) {
+  pending = { action, ids };
+  $("head").textContent = "Tindakan: " + labels[action];
+  $("ids").textContent = ids.join("\n");
+  $("confirm").showModal();
+}
+
+for (const name in filters) {
+  const b = el("button", name, name === filter ? "on" : "");
+  b.onclick = () => {
+    filter = name;
+    for (const other of $("tabs").children) other.className = other === b ? "on" : "";
+    render();
+  };
+  $("tabs").append(b, " ");
+}
+for (const [key, text] of [["disable", "Nonaktifkan"], ["uninstall", "Copot"], ["enable", "Aktifkan"], ["restore", "Pulihkan"], ["stop", "Paksa berhenti"]]) {
+  const b = el("button", text);
+  b.onclick = () => ask(key, [...selected]);
+  $("bar").append(b);
+}
+$("q").oninput = render;
+$("reload").onclick = () => work("", []);
+$("quit").onclick = async () => {
+  await post("/quit", {});
+  document.body.textContent = "Aplikasi sudah ditutup. Tab ini boleh ditutup.";
+};
+$("no").onclick = () => $("confirm").close();
+$("yes").onclick = () => { $("confirm").close(); work(pending.action, pending.ids); };
+work("", []);
+</script>
+</html>

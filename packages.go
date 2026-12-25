@@ -4,21 +4,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"image/color"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
-)
-
-var (
-	colPrimary = color.NRGBA{0, 106, 96, 255}
-	colTonal   = color.NRGBA{204, 232, 226, 255}
-	colSurface = color.NRGBA{244, 251, 248, 255}
-	colCard    = color.NRGBA{233, 239, 237, 255}
-	colDanger  = color.NRGBA{186, 26, 26, 255}
-	colWarn    = color.NRGBA{150, 90, 0, 255}
 )
 
 // Menghapus package ini bisa membuat HP gagal boot atau tidak bisa dipakai.
@@ -44,24 +35,32 @@ var safePrefixes = []string{
 func isCritical(id string) bool { return slices.Contains(critical, id) }
 
 // rating: panduan kasar berdasarkan nama package, bukan jaminan.
-func rating(id string, system bool) (string, color.Color) {
+func rating(id string, system bool) string {
 	contains := func(k string) bool { return strings.Contains(id, k) }
 	prefix := func(k string) bool { return strings.HasPrefix(id, k) }
 	switch {
 	case isCritical(id) || (system && slices.ContainsFunc(risky, contains)):
-		return "Tidak aman", colDanger
+		return "Tidak aman"
 	case !system || slices.ContainsFunc(safePrefixes, prefix):
-		return "Aman", colPrimary
+		return "Aman"
 	default:
-		return "Hati-hati", colWarn
+		return "Hati-hati"
 	}
 }
 
 type pkg struct {
-	id, name                            string
-	system, installed, enabled, selected bool
-	icon                                []byte // PNG, boleh kosong
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	System    bool   `json:"system"`
+	Installed bool   `json:"installed"`
+	Enabled   bool   `json:"enabled"`
+	Critical  bool   `json:"critical"`
+	Rating    string `json:"rating"`
+	Icon      []byte `json:"icon"` // PNG (jadi base64 di JSON), boleh kosong
 }
+
+// validID mencegah karakter shell ikut masuk ke perintah su -c.
+var validID = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
 
 type action int
 
@@ -95,10 +94,12 @@ func loadApps() ([]*pkg, error) {
 		if len(f) < 6 || f[0] != "APP" {
 			continue
 		}
-		p := &pkg{id: f[1], name: f[2], system: f[3] != "0", installed: f[4] != "0", enabled: f[5] != "0"}
+		p := &pkg{ID: f[1], Name: f[2], System: f[3] != "0", Installed: f[4] != "0", Enabled: f[5] != "0"}
+		p.Critical = isCritical(p.ID)
+		p.Rating = rating(p.ID, p.System)
 		if len(f) > 6 {
 			if b, err := base64.StdEncoding.DecodeString(f[6]); err == nil {
-				p.icon = b
+				p.Icon = b
 			}
 		}
 		apps = append(apps, p)
@@ -107,7 +108,7 @@ func loadApps() ([]*pkg, error) {
 		return nil, fmt.Errorf("Gagal membaca aplikasi: %s", out)
 	}
 	sort.SliceStable(apps, func(i, j int) bool {
-		return strings.ToLower(apps[i].name) < strings.ToLower(apps[j].name)
+		return strings.ToLower(apps[i].Name) < strings.ToLower(apps[j].Name)
 	})
 	return apps, nil
 }
