@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -49,14 +48,11 @@ func rating(id string, system bool) string {
 }
 
 type pkg struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	System    bool   `json:"system"`
-	Installed bool   `json:"installed"`
-	Enabled   bool   `json:"enabled"`
-	Critical  bool   `json:"critical"`
-	Rating    string `json:"rating"`
-	Icon      []byte `json:"icon"` // PNG (jadi base64 di JSON), boleh kosong
+	ID, Name                             string
+	System, Installed, Enabled, Critical bool
+	Rating                               string
+	Icon                                 []byte // PNG, boleh kosong
+	Checked                              bool
 }
 
 // validID mencegah karakter shell ikut masuk ke perintah su -c.
@@ -113,7 +109,7 @@ func loadApps() ([]*pkg, error) {
 	return apps, nil
 }
 
-func applyAction(a action, id string, root bool) string {
+func applyAction(a action, id string, root bool) (string, error) {
 	var args []string
 	switch a {
 	case actDisable:
@@ -127,21 +123,10 @@ func applyAction(a action, id string, root bool) string {
 	case actStop:
 		args = []string{"shell", "am", "force-stop", id}
 	}
-	command := strings.Join(args[1:], " ")
-	var result, tag string
-	if root {
-		// Dengan root, "pm disable" juga berhasil pada banyak package yang menolak disable-user.
-		command = strings.ReplaceAll(command, "disable-user", "disable")
-		result, _ = runADB("shell", "su -c '"+command+"'")
-		tag = "[root] "
-	} else {
-		result, _ = runADB(args...)
+	if !root {
+		return runADB(args...)
 	}
-	line := fmt.Sprintf("%s%s: %s", tag, command, strings.TrimSpace(result))
-	f, err := os.OpenFile(filepath.Join(appDir(), "riwayat.txt"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err == nil {
-		defer f.Close()
-		fmt.Fprintln(f, line)
-	}
-	return line
+	// Dengan root, "pm disable" juga berhasil pada banyak package yang menolak disable-user.
+	command := strings.ReplaceAll(strings.Join(args[1:], " "), "disable-user", "disable")
+	return runADB("shell", "su -c '"+command+"'")
 }
